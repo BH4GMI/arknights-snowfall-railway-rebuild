@@ -154,7 +154,7 @@ class Frame:
             return True
         xs, ys = zip(*(card.center for card in self.cards))
         gaps = np.diff(xs)
-        return max(ys) - min(ys) <= 12 and all(gaps >= 40) and (
+        return xs[0] <= 145 and max(ys) - min(ys) <= 12 and all(gaps >= 40) and (
             len(gaps) <= 1 or max(gaps) - min(gaps) <= max(20, 0.2 * np.median(gaps))
         )
 
@@ -218,6 +218,8 @@ class Vision:
         for digit, samples in round_samples.items():
             for sample in samples:
                 self.round_glyphs[digit].append(unpack_glyph(sample))
+        for digit, glyph in self.glyphs.items():
+            self.round_glyphs.setdefault(digit, []).append(glyph)
         path = asset_path("rebuild_icons.json")
         icons = json.loads(path.read_text(encoding="utf-8"))
         self.discard_text = np.frombuffer(bytes.fromhex(icons.pop("discard_prompt")),
@@ -334,49 +336,55 @@ class Vision:
             nodes.append(Node(resource, x, y, True))
         return nodes
 
+    @staticmethod
+    def _order_ring(nodes):
+        """Order map nodes clockwise around the ring starting from the rightmost node."""
+        nodes = list(nodes)
+        cx = sum(node.x for node in nodes) / len(nodes)
+        cy = sum(node.y for node in nodes) / len(nodes)
+        nodes.sort(key=lambda node: math.atan2(node.y - cy, node.x - cx))
+        start = max(range(len(nodes)), key=lambda index: nodes[index].x)
+        nodes = nodes[start:] + nodes[:start]
+
+        def length(route):
+            return sum(math.dist((a.x, a.y), (b.x, b.y)) for a, b in zip(route, route[1:] + route[:1]))
+
+        # A node can sit inside the angular position of its neighbor.
+        while True:
+            candidates = (
+                nodes[:i] + nodes[i:j + 1][::-1] + nodes[j + 1:]
+                for i in range(1, len(nodes) - 1) for j in range(i + 1, len(nodes))
+            )
+            best = min(candidates, key=length)
+            if length(best) >= length(nodes) - 1:
+                break
+            nodes = best
+        area = sum(a.x * b.y - b.x * a.y for a, b in zip(nodes, nodes[1:] + nodes[:1]))
+        if area < 0:
+            nodes[1:] = reversed(nodes[1:])
+        return tuple(nodes)
+
     def map_nodes(self, pixels, wide):
         left, top, right, bottom = 290, 210, 1090, 555
         size = (31, 36) if wide else (30, 30)
-        nodes = self.find_icons(pixels, (left, top, right, bottom), size, 0.89)
+        nodes = self.find_icons(pixels, (left, top, right, bottom), size, 0.86)
         exhausted = self.exhausted_nodes(pixels[top:bottom, left:right], left, top, size, nodes)
         nodes = [node for node in nodes if all(
             math.dist((node.x, node.y), (mark.x, mark.y)) > 24 for mark in exhausted
         )] + exhausted
         if len(nodes) < 3:
             raise RecognitionError("没有读到完整的环形地图")
-        cx = sum(node.x for node in nodes) / len(nodes)
-        cy = sum(node.y for node in nodes) / len(nodes)
-        nodes.sort(key=lambda node: math.atan2(node.y-cy, node.x-cx))
-        start = max(range(len(nodes)), key=lambda index: nodes[index].x)
-        nodes = nodes[start:] + nodes[:start]
-
-        def length(route):
-            return sum(math.dist((a.x, a.y), (b.x, b.y)) for a, b in zip(route, route[1:]+route[:1]))
-
-        # A node can sit inside the angular position of its neighbor.
-        while True:
-            candidates = (
-                nodes[:i] + nodes[i:j+1][::-1] + nodes[j+1:]
-                for i in range(1, len(nodes)-1) for j in range(i+1, len(nodes))
-            )
-            best = min(candidates, key=length)
-            if length(best) >= length(nodes) - 1:
-                break
-            nodes = best
-        area = sum(a.x*b.y-b.x*a.y for a,b in zip(nodes,nodes[1:]+nodes[:1]))
-        if area < 0:
-            nodes[1:] = reversed(nodes[1:])
-        return tuple(nodes)
+        return self._order_ring(nodes)
 
     def read_round(self, frame):
         gray = cv2.cvtColor(frame.pixels, cv2.COLOR_RGB2GRAY)
         end = self.control(frame.pixels, "end")
         if frame.wide:
             x, y = end if end is not None else (1310, 516)
-            band = gray[y-101:y-36]
+            band = gray[max(0, y-106):y-32]
         else:
             x, y = end if end is not None else (1310, 588)
-            band = gray[y-82:y-28]
+            band = gray[max(0, y-88):y-27]
         dx = x - 1310
 
         def pair(left, right, min_height):
@@ -411,7 +419,8 @@ class Vision:
 
         def digit(left, right):
             distances = {value: 1.0 for value in self.round_glyphs if value}
-            for threshold in (92, 111, 125):
+            votes = Counter()
+            for threshold in (92, 111, 125, 140):
                 mask = band[:, left:right] < threshold
                 _, labels, boxes, _ = cv2.connectedComponentsWithStats(mask.astype("uint8"))
                 candidates = [(area, index) for index, (_, _, w, h, area) in enumerate(boxes[1:], 1)
@@ -425,24 +434,43 @@ class Vision:
                 # components against the HUD's textured background.
                 for index, (x1, y1, w, h, area) in enumerate(boxes[1:], 1):
                     overlap = min(x0 + width, x1 + w) - max(x0, x1)
-                    gap = max(y0, y1) - min(y0 + height, y1 + h)
-                    if index != primary and area >= 12 and h >= 4 and overlap * 2 >= min(width, w) and gap <= 3:
+                    h_gap = max(x0, x1) - min(x0 + width, x1 + w)
+                    v_gap = max(y0, y1) - min(y0 + height, y1 + h)
+                    merged_width = max(x0 + width, x1 + w) - min(x0, x1)
+                    same_vertical = overlap * 2 >= min(width, w) and v_gap <= 3
+                    same_digit_loop = (
+                        h_gap <= 10 and v_gap <= 3 and merged_width <= max(24, round(height * 0.65))
+                        and y1 >= y0 - 4 and y1 + h <= y0 + height + 4
+                    )
+                    if index != primary and area >= 10 and h >= 4 and (same_vertical or same_digit_loop):
                         mask |= labels == index
                 y, x = np.where(mask)
                 if len(x) < 14:
                     continue
                 glyph = self.normalize(mask[y.min():y.max()+1, x.min():x.max()+1])
+                th_distances = {}
                 for value in distances:
                     templates = self.round_glyphs[value]
-                    distances[value] = min(distances[value], *(np.mean(glyph != t) for t in templates))
+                    d = min(np.mean(glyph != t) for t in templates)
+                    th_distances[value] = d
+                    if d < distances[value]:
+                        distances[value] = d
+                th_rank = sorted(th_distances, key=th_distances.get)
+                if th_distances[th_rank[0]] <= 0.28 and th_distances[th_rank[1]] - th_distances[th_rank[0]] >= 0.028:
+                    votes[th_rank[0]] += 1
+            if votes:
+                top_votes = votes.most_common(2)
+                if len(top_votes) == 1 or top_votes[0][1] > top_votes[1][1]:
+                    return top_votes[0][0]
             ranking = sorted(distances, key=distances.get)
             first, second = ranking[:2]
-            if distances[first] > 0.30 or distances[second] - distances[first] < 0.028:
+            margin = 0.020 if distances[first] <= 0.18 else 0.028
+            if distances[first] > 0.30 or distances[second] - distances[first] < margin:
                 raise RecognitionError("无法可靠读取回合数")
             return first
 
-        current = pair(1248+dx, 1310+dx, 28) or digit(1278+dx, 1310+dx)
-        total = pair(1318+dx, 1356+dx, 21) or digit(1318+dx, (1341 if frame.wide else 1337)+dx)
+        current = pair(1248+dx, 1310+dx, 28) or digit(1252+dx, 1310+dx)
+        total = pair(1318+dx, 1356+dx, 21) or digit(1316+dx, (1344 if frame.wide else 1340)+dx)
         if current > total:
             raise RecognitionError("识别出的回合数超出范围")
         return current, total
@@ -545,6 +573,20 @@ class Vision:
                 wide = True
                 nodes = self.map_nodes(pixels, wide)
         position = self.beam_position(pixels, nodes)
+        beam_node = nodes[position]
+        size = (31, 36) if wide else (30, 30)
+        corridor = (
+            max(290, beam_node.x - 35), max(210, beam_node.y - 220),
+            min(1090, beam_node.x + 35), max(210, beam_node.y - 35),
+        )
+        if corridor[2] - corridor[0] >= size[0] and corridor[3] - corridor[1] >= size[1]:
+            extra = [
+                cand for cand in self.find_icons(pixels, corridor, size, 0.77, limit=1)
+                if all(math.dist((cand.x, cand.y), (n.x, n.y)) > 28 for n in nodes)
+            ]
+            if extra:
+                nodes = self._order_ring(nodes + tuple(extra))
+                position = nodes.index(beam_node)
         return Frame(pixels, position, self.cards(pixels), nodes, wide)
 
     @staticmethod
@@ -685,7 +727,22 @@ class Vision:
         region = (pixels[295:555, 330:1110].min(2) > 182).astype(np.uint8)
         template = cv2.resize(self.discard_text.astype(np.uint8), (348, 38), interpolation=cv2.INTER_NEAREST)
         scales = ((1, 1), (.8, 1), (1.2, 1), (1, .8), (1, 1.2), (.8, .8), (1.2, 1.2))
-        return target if self.match_glyph(region, template, 0.49, scales) is not None else None
+        if self.match_glyph(region, template, 0.49, scales) is not None:
+            return target
+        modal = pixels[330:560:4, 400:1040:4].astype(np.int16)
+        if np.mean((modal[:, :, 2] - modal[:, :, 0] > 40) & (modal[:, :, 2] > 90)) >= 0.60:
+            try:
+                import winocr
+                from PIL import ImageOps
+                crop = Image.fromarray(np.where(pixels[395:495, 500:940].min(2) > 182, 0, 255).astype("uint8"))
+                ocr_text = winocr.recognize_pil_sync(
+                    ImageOps.expand(crop, 15, 255), lang="zh-Hans-CN"
+                )["text"].replace(" ", "")
+                if any(word in ocr_text for word in ("修缮", "放弃", "回合")):
+                    return target
+            except Exception:
+                return target
+        return None
 
     def discard_prompt(self, pixels):
         return self.discard_target(pixels) is not None
@@ -753,7 +810,7 @@ class Vision:
             raise RecognitionError(f"无法识别任务栏数字，区域 {box}")
 
         gray = np.asarray(image)
-        score_strip = gray[17:72 if frame.wide else 57, 1255:1382] < 145
+        score_strip = gray[17:72 if frame.wide else 65, 1255:1382] < 145
         big = 26 if frame.wide else 22
         _, _, boxes, _ = cv2.connectedComponentsWithStats(score_strip.astype("uint8"))
         ends = [x+w for x, _, w, h, _ in boxes[1:] if h >= big and 5 <= w <= 38]
@@ -761,13 +818,18 @@ class Vision:
             raise RecognitionError("找不到重建值的大号数字")
         split = int(max(ends))
         score_text = self.hud_digits(score_strip[:, :split], big)
-        target_text = self.hud_digits(score_strip[:, split:], 13, slash=True)
+        target_mask = score_strip[:, split:].copy()
+        _, target_labels, target_boxes, _ = cv2.connectedComponentsWithStats(target_mask.astype("uint8"))
+        for idx, (bx, _, bw, _, _) in enumerate(target_boxes[1:], 1):
+            if bx + bw >= target_mask.shape[1] - 1:
+                target_mask[target_labels == idx] = False
+        target_text = self.hud_digits(target_mask, 11, slash=True)
         if not score_text.isdecimal() or not re.fullmatch(r"/[1-9]\d*", target_text):
             raise RecognitionError("无法识别当前重建值和总目标")
         score, target = int(score_text), int(target_text[1:])
         icons = self.find_icons(
-            frame.pixels, (1135, 80, 1293, 342 if frame.wide else 286),
-            (29, 35) if frame.wide else (29, 29), 0.88
+            frame.pixels, (1095, 80, 1305, 345),
+            (29, 35) if frame.wide else (29, 29), 0.78
         )
         rows = []
         for node in sorted(icons, key=lambda icon: (icon.y, icon.x)):
@@ -775,6 +837,11 @@ class Vision:
                 rows.append([])
             rows[-1].append(node)
         if not rows:
+            if score >= target:
+                current = frame.nodes[frame.position]
+                base = 0 if current.blocked else self.node_yield(
+                    gray, current, 36 if frame.wide else 30)
+                return score, target, [], base
             raise RecognitionError("未识别到右上角的任务")
         tasks = []
         for row in rows:
@@ -784,12 +851,18 @@ class Vision:
                     raise RecognitionError("同一任务中识别到重复的资源图标")
                 x, y = node.x, node.y
                 center_y = min(item.y for item in row)
-                progress, limit = ratio((x+26, center_y-17, x+84, center_y+4))
+                progress, limit = ratio((x+26, center_y-17, x+92, center_y+4))
                 if not 0 <= progress <= limit or limit <= 0:
                     raise RecognitionError("识别出的任务进度超出范围")
                 values[node.resource] = (progress, limit)
             y = round(sum(node.y for node in row) / len(row))
-            reward = self.hud_digits(gray[y-10:y+12, 1403:1421] > 176, 9)
+            reward_strip = gray[max(0, y-14):y+14, 1392:1430] > 176
+            _, reward_labels, reward_boxes, _ = cv2.connectedComponentsWithStats(reward_strip.astype("uint8"))
+            reward_mask = np.zeros_like(reward_strip, dtype=bool)
+            for idx, (rx, ry, rw, rh, _) in enumerate(reward_boxes[1:], 1):
+                if rx > 0 and ry > 0 and ry + rh < reward_strip.shape[0] and rx + rw < reward_strip.shape[1]:
+                    reward_mask |= (reward_labels == idx)
+            reward = self.hud_digits(reward_mask, 10)
             if not reward.isdecimal() or int(reward) <= 0:
                 raise RecognitionError(f"无法识别第 {len(tasks)+1} 行任务奖励")
             tasks.append({"progress": values, "points": int(reward)})
@@ -1090,6 +1163,9 @@ def wait_for(game, vision, predicate, message, timeout=8, stable=True,
                 if not stable or (
                     previous is not None and frame.position == previous.position
                     and frame.hand == previous.hand and same_map(previous, frame)
+                    and len(frame.cards) == len(previous.cards)
+                    and all(abs(a.center[0] - b.center[0]) <= 8
+                            for a, b in zip(previous.cards, frame.cards))
                 ):
                     return frame
                 previous = frame
@@ -1107,6 +1183,12 @@ def execute_round(game, vision, frame, action, probe_move=False):
     expected[action.card] -= 1
     expected_hand = tuple(sorted(expected.elements()))
     for attempt in range(2):
+        live = wait_for(
+            game, vision,
+            lambda new: new.position == frame.position and new.hand == frame.hand and new.settled_cards,
+            "点击前等待手牌稳定", timeout=2.5,
+        )
+        frame = live
         card = next((card for card in frame.cards if card.value == action.card), None)
         if card is None:
             raise RecognitionError(f"找不到需要使用的 {action.card} 点牌")
