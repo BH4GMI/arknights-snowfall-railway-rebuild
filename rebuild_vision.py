@@ -554,6 +554,16 @@ class Vision:
                 verified.append(frame)
             if len(verified) == 1:
                 return verified[0]
+            if len(verified) > 1:
+                standard = []
+                for frame in verified:
+                    try:
+                        self.read_hud(frame, allow_expanded_tasks=False)
+                    except RecognitionError:
+                        continue
+                    standard.append(frame)
+                if len(standard) == 1:
+                    return standard[0]
             raise RecognitionError("检测到多个可能的游戏布局，无法唯一定位点击位置")
         raise error
 
@@ -733,15 +743,14 @@ class Vision:
         if np.mean((modal[:, :, 2] - modal[:, :, 0] > 40) & (modal[:, :, 2] > 90)) >= 0.60:
             try:
                 import winocr
-                from PIL import ImageOps
                 crop = Image.fromarray(np.where(pixels[395:495, 500:940].min(2) > 182, 0, 255).astype("uint8"))
                 ocr_text = winocr.recognize_pil_sync(
                     ImageOps.expand(crop, 15, 255), lang="zh-Hans-CN"
                 )["text"].replace(" ", "")
-                if any(word in ocr_text for word in ("修缮", "放弃", "回合")):
+                if "放弃" in ocr_text or ("修缮" in ocr_text and "回合" in ocr_text):
                     return target
             except Exception:
-                return target
+                return None
         return None
 
     def discard_prompt(self, pixels):
@@ -775,7 +784,7 @@ class Vision:
             return None
         return int(digits) if digits.isdecimal() else None
 
-    def read_hud(self, frame):
+    def read_hud(self, frame, *, allow_expanded_tasks=True):
         """Read visible task rows and their independent resource counters."""
         import winocr
 
@@ -827,21 +836,28 @@ class Vision:
         if not score_text.isdecimal() or not re.fullmatch(r"/[1-9]\d*", target_text):
             raise RecognitionError("无法识别当前重建值和总目标")
         score, target = int(score_text), int(target_text[1:])
-        icons = self.find_icons(
-            frame.pixels, (1095, 80, 1305, 345),
-            (29, 35) if frame.wide else (29, 29), 0.78
-        )
+        try:
+            tasks = self.read_task_rows(frame, gray, ratio, score >= target, expanded=False)
+        except RecognitionError:
+            if not allow_expanded_tasks:
+                raise
+            tasks = self.read_task_rows(frame, gray, ratio, score >= target, expanded=True)
+        current = frame.nodes[frame.position]
+        base = 0 if current.blocked else self.node_yield(gray, current, 36 if frame.wide else 30)
+        return score, target, tasks, base
+
+    def read_task_rows(self, frame, gray, ratio, goal_met, *, expanded):
+        box = (1095, 80, 1305, 345) if expanded else (1135, 80, 1293, 342 if frame.wide else 286)
+        icons = self.find_icons(frame.pixels, box, (29, 35) if frame.wide else (29, 29),
+                                0.78 if expanded else 0.88)
         rows = []
         for node in sorted(icons, key=lambda icon: (icon.y, icon.x)):
             if not rows or abs(rows[-1][0].y - node.y) > 21:
                 rows.append([])
             rows[-1].append(node)
         if not rows:
-            if score >= target:
-                current = frame.nodes[frame.position]
-                base = 0 if current.blocked else self.node_yield(
-                    gray, current, 36 if frame.wide else 30)
-                return score, target, [], base
+            if goal_met:
+                return []
             raise RecognitionError("未识别到右上角的任务")
         tasks = []
         for row in rows:
@@ -851,25 +867,25 @@ class Vision:
                     raise RecognitionError("同一任务中识别到重复的资源图标")
                 x, y = node.x, node.y
                 center_y = min(item.y for item in row)
-                progress, limit = ratio((x+26, center_y-17, x+92, center_y+4))
+                progress, limit = ratio((x+26, center_y-17, x+(92 if expanded else 84), center_y+4))
                 if not 0 <= progress <= limit or limit <= 0:
                     raise RecognitionError("识别出的任务进度超出范围")
                 values[node.resource] = (progress, limit)
             y = round(sum(node.y for node in row) / len(row))
-            reward_strip = gray[max(0, y-14):y+14, 1392:1430] > 176
-            _, reward_labels, reward_boxes, _ = cv2.connectedComponentsWithStats(reward_strip.astype("uint8"))
-            reward_mask = np.zeros_like(reward_strip, dtype=bool)
-            for idx, (rx, ry, rw, rh, _) in enumerate(reward_boxes[1:], 1):
-                if rx > 0 and ry > 0 and ry + rh < reward_strip.shape[0] and rx + rw < reward_strip.shape[1]:
-                    reward_mask |= (reward_labels == idx)
-            reward = self.hud_digits(reward_mask, 10)
+            if expanded:
+                reward_strip = gray[max(0, y-14):y+14, 1392:1430] > 176
+                _, reward_labels, reward_boxes, _ = cv2.connectedComponentsWithStats(reward_strip.astype("uint8"))
+                reward_mask = np.zeros_like(reward_strip, dtype=bool)
+                for idx, (rx, ry, rw, rh, _) in enumerate(reward_boxes[1:], 1):
+                    if rx > 0 and ry > 0 and ry + rh < reward_strip.shape[0] and rx + rw < reward_strip.shape[1]:
+                        reward_mask |= (reward_labels == idx)
+                reward = self.hud_digits(reward_mask, 10)
+            else:
+                reward = self.hud_digits(gray[y-10:y+12, 1403:1421] > 176, 9)
             if not reward.isdecimal() or int(reward) <= 0:
                 raise RecognitionError(f"无法识别第 {len(tasks)+1} 行任务奖励")
             tasks.append({"progress": values, "points": int(reward)})
-        current = frame.nodes[frame.position]
-        base = 0 if current.blocked else self.node_yield(
-            gray, current, 36 if frame.wide else 30)
-        return score, target, tasks, base
+        return tasks
 
 
 def desktop_pixels(image):
